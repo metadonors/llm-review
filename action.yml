@@ -1,0 +1,23 @@
+name: llm-review
+description: Review di bug e sicurezza di una PR o di un push con gpt-oss-120b su Scaleway AI.
+
+inputs:
+  scaleway-key:
+    description: Chiave Scaleway AI. Se manca, la review si salta con un avviso.
+    required: false
+  github-token:
+    description: Token per leggere il diff e scrivere il commento.
+    required: true
+  reasoning-effort:
+    description: Livello di ragionamento di partenza (max, high, medium, low).
+    default: max
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        SCALEWAY_LLM_GPT_OSS: ${{ inputs.scaleway-key }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        LLM_REASONING_EFFORT: ${{ inputs.reasoning-effort }}
+      run: python3 "$GITHUB_ACTION_PATH/llm_review.py"

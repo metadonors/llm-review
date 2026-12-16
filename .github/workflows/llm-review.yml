@@ -1,0 +1,48 @@
+name: llm-review
+
+# Richiamato dal workflow llm-review di ogni repo. Il commento e' un parere, non blocca il merge.
+
+on:
+  workflow_call:
+    secrets:
+      SCALEWAY_LLM_GPT_OSS:
+        required: false
+
+permissions: {}
+
+jobs:
+  pull-request:
+    if: github.event_name == 'pull_request' && !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # Solo i file della radice, per leggere CLAUDE.md o AGENTS.md.
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - uses: metadonors/llm-review@main
+        with:
+          scaleway-key: ${{ secrets.SCALEWAY_LLM_GPT_OSS }}
+          github-token: ${{ github.token }}
+
+  push:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Il commento su un commit richiede contents: write.
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+          persist-credentials: false
+      - uses: metadonors/llm-review@main
+        with:
+          scaleway-key: ${{ secrets.SCALEWAY_LLM_GPT_OSS }}
+          github-token: ${{ github.token }}
