@@ -60,7 +60,7 @@ class FilterDiff(unittest.TestCase):
 
     def test_solo_lock_dichiarato_senza_chiamare_il_modello(self):
         with mock.patch.object(r, "ask") as ask:
-            body, reviewed = r.run_review(file_diff("yarn.lock"), "t")
+            body, reviewed, _ = r.run_review(file_diff("yarn.lock"), "t")
         ask.assert_not_called()
         self.assertFalse(reviewed)
         self.assertIn("yarn.lock", body)
@@ -105,7 +105,7 @@ class Segreti(unittest.TestCase):
                 + file_diff("deploy/id_rsa") + file_diff("app.py"))
         sent = []
         with mock.patch.object(r, "ask", side_effect=lambda s, d, ru, i="", c="": sent.append(d) or "ok"):
-            body, _ = r.run_review(diff, "t")
+            body, _, _ = r.run_review(diff, "t")
         self.assertNotIn(".env", sent[0])
         self.assertNotIn("id_rsa", sent[0])
         self.assertIn("app.py", sent[0])
@@ -153,7 +153,7 @@ class Sanitize(unittest.TestCase):
         diff = esclusi + file_diff("a.py", r.MAX_DIFF - 100) + omessi
         full = "x\n" * (r.MAX_REVIEW // 2)
         with mock.patch.object(r, "ask", return_value=r.clip(full)):
-            body, _ = r.run_review(diff, "t")
+            body, _, _ = r.run_review(diff, "t")
         self.assertIn("Non revisionati", body)
         self.assertIn("Esclusi", body)
         self.assertLessEqual(len(body), r.MAX_BODY)
@@ -283,7 +283,7 @@ class Contesto(unittest.TestCase):
     def test_file_lungo_dichiarato_nelle_note(self):
         with mock.patch.object(r, "gh", return_value="y" * (r.MAX_CONTEXT_FILE + 1)), \
                 mock.patch.object(r, "ask", return_value="ok"):
-            body, _ = r.run_review(file_diff("lungo.py"), "t", ref="abc")
+            body, _, _ = r.run_review(file_diff("lungo.py"), "t", ref="abc")
         self.assertIn("non inviati come contesto", body)
         self.assertIn("lungo.py", body)
 
@@ -344,7 +344,7 @@ class Contesto(unittest.TestCase):
         self.assertNotIn("K=2", out)
         with mock.patch.object(r, "gh", return_value="x = 1\n") as gh, \
                 mock.patch.object(r, "ask", return_value="ok"):
-            body, _ = r.run_review(puro + modificato + file_diff("a.py"), "t", ref="abc")
+            body, _, _ = r.run_review(puro + modificato + file_diff("a.py"), "t", ref="abc")
         self.assertEqual(gh.call_count, 1)  # solo a.py
         self.assertIn("possibile segreto", body)
         self.assertIn(".env", body)
@@ -588,6 +588,47 @@ class ReviewPr(unittest.TestCase):
         post = [c for c in calls if c[0] == "POST"]
         self.assertEqual(len(post), 1)
         self.assertIn("pnpm-lock.yaml", post[0][2]["body"])
+
+
+class CheckRosso(unittest.TestCase):
+    def review(self, std, adv="LGTM: nessun problema critico riscontrato."):
+        with mock.patch.object(r, "ask", side_effect=[std, adv]):
+            return r.run_review(file_diff("a.py"), "t")
+
+    def test_rilievo_alto_o_critico_blocca(self):
+        for heading in ("#### [ALTA] x", "#### [alto] x", "### [ Critica ] x"):
+            body, _, blocking = self.review(heading)
+            self.assertTrue(blocking, heading)
+            self.assertIn(r.RED_NOTE, body)
+
+    def test_rilievo_di_sicurezza_blocca(self):
+        _, _, blocking = self.review("LGTM: nessun problema critico riscontrato.", "#### [CRITICA] x")
+        self.assertTrue(blocking)
+
+    def test_media_bassa_e_lgtm_non_bloccano(self):
+        for std in ("#### [MEDIA] x", "#### [BASSA] x", "gravita' alta citata nel testo",
+                    "LGTM: nessun problema critico riscontrato."):
+            body, _, blocking = self.review(std)
+            self.assertFalse(blocking, std)
+            self.assertNotIn(r.RED_NOTE, body)
+
+    def test_pr_bloccante_esce_rosso(self):
+        ev = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_ev_rosso.json")
+        with open(ev, "w", encoding="utf-8") as f:
+            json.dump({"pull_request": {"number": 1}}, f)
+        try:
+            with mock.patch.dict(os.environ, {"GITHUB_EVENT_PATH": ev}), \
+                    mock.patch.object(r, "LLM_KEY", "k"), \
+                    mock.patch.object(r, "EVENT", "pull_request"), \
+                    mock.patch.object(r, "review_pr", return_value=True):
+                self.assertEqual(r.main(), 1)
+            with mock.patch.dict(os.environ, {"GITHUB_EVENT_PATH": ev}), \
+                    mock.patch.object(r, "LLM_KEY", "k"), \
+                    mock.patch.object(r, "EVENT", "pull_request"), \
+                    mock.patch.object(r, "review_pr", return_value=False):
+                self.assertEqual(r.main(), 0)
+        finally:
+            os.remove(ev)
 
 
 class Comments(unittest.TestCase):
