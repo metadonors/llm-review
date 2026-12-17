@@ -1,6 +1,6 @@
 name: llm-review
 
-# Richiamato dal workflow llm-review di ogni repo. Il commento e' un parere, non blocca il merge.
+# Richiamato dal workflow llm-review di ogni repo. Un rilievo alto o critico rende rosso il check della PR.
 
 on:
   workflow_call:

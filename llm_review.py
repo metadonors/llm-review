@@ -15,7 +15,9 @@ Esito del job:
 - secret SCALEWAY_LLM_GPT_OSS assente (PR da fork, Dependabot, repo non configurato):
   avviso e uscita 0, non c'e' niente da fare;
 - errore di API (GitHub o Scaleway): uscita 1, il job diventa rosso. Una review che non
-  e' avvenuta deve vedersi.
+  e' avvenuta deve vedersi;
+- PR con almeno un rilievo di gravita' alta o critica: uscita 1, check rosso. Il merge resta
+  possibile: chi lo fa lascia nella PR il perche'.
 """
 
 import json
@@ -73,6 +75,11 @@ def parse_effort(value):
 
 REASONING_EFFORT = parse_effort(os.environ.get("LLM_REASONING_EFFORT"))
 MARKER = "<!-- llm-review:scaleway -->"
+BLOCKING = re.compile(r"^#{2,4}\s*\[\s*(critic[ao]|alt[ao])\s*\]", re.I | re.M)
+RED_NOTE = (
+    "**Check rosso:** almeno un rilievo di gravita' alta o critica. "
+    "Se fai il merge lo stesso, scrivi nella PR il perche'."
+)
 
 # File che non si revisionano: generati, lock, traduzioni, binari.
 SKIP_FILE = re.compile(
@@ -473,7 +480,7 @@ def _render(title, diff_note, std, adv):
 
 </details>
 
-<sub>{LLM_MODEL}. Parere automatico, non un cancello: va letto, non obbedito.</sub>"""
+<sub>{LLM_MODEL}. Revisione automatica: un rilievo di gravita' alta o critica rende rosso il check.</sub>"""
 
 
 def summary(text):
@@ -543,7 +550,7 @@ def file_context(diff, ref):
 
 
 def run_review(diff_raw, title, intent="", ref=None):
-    """Ritorna (body, revisionato). Diff vuoto dopo i filtri: body che lo dice, revisionato=False."""
+    """Ritorna (body, revisionato, bloccante). Diff vuoto dopo i filtri: revisionato=False."""
     diff, skipped, omitted, partial = filter_diff(diff_raw)
     notes = []
     secret = [n for n in skipped if SECRET_FILE.search(n)]
@@ -568,7 +575,7 @@ def run_review(diff_raw, title, intent="", ref=None):
         log("Diff vuoto dopo i filtri: niente da revisionare.")
         log("::notice::Solo file generati, lock o binari: nessuna review.")
         msg = "Solo file generati, lock o binari in questo diff: niente da revisionare."
-        return render(title, notes_text(notes), msg, msg), False
+        return render(title, notes_text(notes), msg, msg), False, False
     rules = project_rules()
     if len(rules) > MAX_RULES:
         rules = rules[:MAX_RULES]
@@ -588,9 +595,12 @@ def run_review(diff_raw, title, intent="", ref=None):
         log(f"Contesto: {len(context)} caratteri, file senza contesto: {len(missing)}")
     std = ask(PROMPT_BUG, diff, rules, intent, context)
     adv = ask(PROMPT_ADV, diff, rules, intent, context)
+    blocking = bool(BLOCKING.search(std) or BLOCKING.search(adv))
+    if blocking:
+        notes.insert(0, RED_NOTE)
     body = render(title, notes_text(notes), std, adv)
     summary(body)
-    return body, True
+    return body, True, blocking
 
 
 def is_own_comment(c):
@@ -598,12 +608,13 @@ def is_own_comment(c):
 
 
 def review_pr(event):
+    """Ritorna True se la review ha rilievi di gravita' alta o critica."""
     pr = event["pull_request"]
     num = pr["number"]
     diff = gh("GET", f"/repos/{REPO}/pulls/{num}", accept="application/vnd.github.v3.diff")
     intent = f"{pr.get('title') or ''}\n\n{pr.get('body') or ''}"
     sha = pr["head"]["sha"]
-    body, _ = run_review(diff, f"PR #{num} @ {sha[:7]}", intent, ref=sha)
+    body, _, blocking = run_review(diff, f"PR #{num} @ {sha[:7]}", intent, ref=sha)
     # Un solo commento per PR, aggiornato a ogni push.
     existing = None
     page = 1
@@ -620,6 +631,7 @@ def review_pr(event):
         # Anche una PR di soli file generati, lock o binari ha il suo commento visibile.
         c = gh("POST", f"/repos/{REPO}/issues/{num}/comments", {"body": body})
         log(f"Commento creato: {c['html_url']}")
+    return blocking
 
 
 def review_push(event):
@@ -647,7 +659,7 @@ def review_push(event):
         return
     branch = event["ref"].removeprefix("refs/heads/")
     intent = "\n".join(c.get("message", "") for c in event.get("commits") or [])
-    body, reviewed = run_review(diff, f"push su {branch} {before[:7]}..{after[:7]}", intent, ref=after)
+    body, reviewed, _ = run_review(diff, f"push su {branch} {before[:7]}..{after[:7]}", intent, ref=after)
     if not reviewed:
         return
     c = gh("POST", f"/repos/{REPO}/commits/{after}/comments", {"body": body})
@@ -663,7 +675,10 @@ def main():
         event = json.load(f)
     try:
         if EVENT == "pull_request":
-            review_pr(event)
+            if review_pr(event):
+                log("::error::Rilievi di gravita' alta o critica: check rosso. Se fai il merge "
+                    "lo stesso, scrivi nella PR il perche'.")
+                return 1
         elif EVENT == "push":
             review_push(event)
         else:
