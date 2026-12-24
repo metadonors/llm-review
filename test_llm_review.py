@@ -3,7 +3,6 @@
 import json
 import os
 import re
-import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -230,8 +229,8 @@ class Intento(unittest.TestCase):
 
     def test_review_pr_passa_titolo_e_descrizione(self):
         seen = []
-        with mock.patch.object(r, "gh", side_effect=[file_diff("a.py"), [], {"html_url": "u"}]), \
-                mock.patch.object(r, "ask", side_effect=lambda s, d, ru, i="": seen.append(i) or "ok"):
+        with mock.patch.object(r, "gh", side_effect=[file_diff("a.py"), "x = 1\n", [], {"html_url": "u"}]), \
+                mock.patch.object(r, "ask", side_effect=lambda s, d, ru, i="", c="": seen.append(i) or "ok"):
             r.review_pr({"pull_request": {"number": 1, "head": {"sha": "abc1234"},
                                           "title": "Titolo", "body": "Perche' lo faccio"}})
         self.assertEqual(len(seen), 2)
@@ -241,7 +240,7 @@ class Intento(unittest.TestCase):
 
     def test_intento_troncato(self):
         seen = []
-        with mock.patch.object(r, "ask", side_effect=lambda s, d, ru, i="": seen.append(i) or "ok"):
+        with mock.patch.object(r, "ask", side_effect=lambda s, d, ru, i="", c="": seen.append(i) or "ok"):
             r.run_review(file_diff("a.py"), "t", "x" * (r.MAX_INTENT + 500))
         self.assertEqual(len(seen[0]), r.MAX_INTENT)
 
@@ -249,128 +248,137 @@ class Intento(unittest.TestCase):
         seen = []
         event = {"before": "a" * 40, "after": "b" * 40, "ref": "refs/heads/master",
                  "commits": [{"message": "Primo motivo"}, {"message": "Secondo motivo"}]}
-        with mock.patch.object(r, "gh", side_effect=[[], file_diff("a.py"), {"html_url": "c"}]), \
-                mock.patch.object(r, "ask", side_effect=lambda s, d, ru, i="": seen.append(i) or "ok"):
+        with mock.patch.object(r, "gh", side_effect=[[], file_diff("a.py"), "x = 1\n", {"html_url": "c"}]), \
+                mock.patch.object(r, "ask", side_effect=lambda s, d, ru, i="", c="": seen.append(i) or "ok"):
             r.review_push(event)
         self.assertIn("Primo motivo", seen[0])
         self.assertIn("Secondo motivo", seen[1])
 
 
-class Strumenti(unittest.TestCase):
-    def setUp(self):
-        self.addCleanup(os.chdir, os.getcwd())
-        self.addCleanup(r.HIDDEN.clear)
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        os.chdir(tmp.name)
-        subprocess.run(["git", "init", "-q"], check=True)
+class Contesto(unittest.TestCase):
+    def test_file_completi_alla_versione_della_pr(self):
+        urls, seen = [], []
 
-    def add(self, name, text):
-        os.makedirs(os.path.dirname(name) or ".", exist_ok=True)
-        with open(name, "w", encoding="utf-8") as f:
-            f.write(text)
-        subprocess.run(["git", "add", "-f", name], check=True)
+        def gh(method, path, body=None, accept=None):
+            urls.append(path)
+            if path.endswith("/pulls/1"):
+                return file_diff("pkg/a b.py") + file_diff("lungo.py") + file_diff("tolto.py")
+            if "lungo.py" in path:
+                return "y" * (r.MAX_CONTEXT_FILE + 1)
+            if "tolto.py" in path:
+                raise r.urllib.error.HTTPError("u", 404, "x", {}, None)
+            if "/contents/" in path:
+                return "def a():\n    return 1\n"
+            return [] if method == "GET" else {"html_url": "u"}
 
-    def run_tool(self, name, **args):
-        return r.run_tool({"function": {"name": name, "arguments": json.dumps(args)}})
+        with mock.patch.object(r, "gh", side_effect=gh), \
+                mock.patch.object(r, "ask", side_effect=lambda s, d, ru, i="", c="": seen.append(c) or "ok"):
+            r.review_pr({"pull_request": {"number": 1, "head": {"sha": "abc1234"}, "title": "t"}})
+        self.assertTrue(any(u.endswith("/contents/pkg/a%20b.py?ref=abc1234") for u in urls))
+        self.assertEqual(len(seen), 2)
+        self.assertIn("----- file: pkg/a b.py -----\ndef a():", seen[0])
+        self.assertNotIn("lungo.py", seen[0])
+        self.assertNotIn("tolto.py", seen[0])
 
-    def test_legge_un_file_con_i_numeri_di_riga(self):
-        self.add("a/b.py", "uno\ndue\ntre")
-        self.assertEqual(self.run_tool("read_file", path="a/b.py", start=2), "2: due\n3: tre")
+    def test_file_lungo_dichiarato_nelle_note(self):
+        with mock.patch.object(r, "gh", return_value="y" * (r.MAX_CONTEXT_FILE + 1)), \
+                mock.patch.object(r, "ask", return_value="ok"):
+            body, _, _ = r.run_review(file_diff("lungo.py"), "t", ref="abc")
+        self.assertIn("non inviati come contesto", body)
+        self.assertIn("lungo.py", body)
 
-    def test_file_lungo_a_pezzi_e_lo_dichiara(self):
-        self.add("a.py", "x\n" * (r.MAX_FILE_LINES + 5))
-        self.assertIn(f"[il file ha {r.MAX_FILE_LINES + 6} righe]", self.run_tool("read_file", path="a.py"))
+    def test_contesto_entro_il_tetto(self):
+        names = [f"f{n}.py" for n in range(10)]
+        with mock.patch.object(r, "gh", return_value="z" * (r.MAX_CONTEXT_FILE - 100)):
+            text, missing = r.file_context("".join(file_diff(n) for n in names), "abc")
+        self.assertLessEqual(len(text), r.MAX_CONTEXT)
+        self.assertTrue(missing)
 
-    def test_cerca_nel_codice_e_nei_nomi(self):
-        self.add("a/b.py", "from x import tools\n")
-        self.add("c.py", "tools = 1\n")
-        self.assertEqual(self.run_tool("grep", pattern="import +tools"), "a/b.py:1: from x import tools")
-        self.assertEqual(self.run_tool("grep", pattern="tools", path="c.py"), "c.py:1: tools = 1")
-        self.assertEqual(self.run_tool("grep", pattern="manca"), "nessun risultato")
-        self.assertEqual(self.run_tool("find_files", text="b.p"), "a/b.py")
+    def test_tetto_al_numero_di_file_letti(self):
+        names = [f"f{n}.py" for n in range(r.MAX_CONTEXT_FILES + 5)]
+        with mock.patch.object(r, "gh", return_value="x = 1\n") as gh:
+            text, missing = r.file_context("".join(file_diff(n) for n in names), "abc")
+        self.assertEqual(gh.call_count, r.MAX_CONTEXT_FILES)
+        self.assertEqual(missing, names[r.MAX_CONTEXT_FILES:])
 
-    def test_niente_fuori_dal_repository(self):
-        self.add("a.py", "x")
-        with open("lasciato-dal-runner", "w") as f:
-            f.write("chiave")
-        os.symlink("/etc/passwd", "link")
-        os.symlink("/etc", "dir")
-        subprocess.run(["git", "add", "link", "dir"], check=True)
-        for path in ("../a.py", "/etc/passwd", ".git/config", "lasciato-dal-runner", "link", "dir/passwd"):
-            self.assertTrue(self.run_tool("read_file", path=path).startswith("errore:"), path)
-        self.assertEqual(self.run_tool("grep", pattern="chiave"), "nessun risultato")
-        self.assertTrue(self.run_tool("grep", pattern="root", path="../../etc").startswith("errore:"))
+    def test_tetto_pieno_non_legge_altri_file(self):
+        first = "----- file: f0.py -----\nx = 1\n\n"
+        with mock.patch.object(r, "MAX_CONTEXT", len(first)), \
+                mock.patch.object(r, "gh", return_value="x = 1\n") as gh:
+            text, missing = r.file_context(file_diff("f0.py") + file_diff("f1.py"), "abc")
+        self.assertEqual(text, first)
+        self.assertEqual(gh.call_count, 1)
+        self.assertEqual(missing, ["f1.py"])
 
-    def test_segreti_nascosti_a_tutti_gli_strumenti(self):
-        self.add(".env", "TOKEN=abc")
-        self.add("config.txt", "TOKEN=abc")
-        r.filter_diff("diff --git a/.env b/config.txt\nrename from .env\nrename to config.txt\n"
-                      "--- a/.env\n+++ b/config.txt\n@@ -1 +1 @@\n+TOKEN=abc\n")
-        for name in (".env", "config.txt"):
-            self.assertTrue(self.run_tool("read_file", path=name).startswith("errore:"))
-            self.assertEqual(self.run_tool("find_files", text=name), "nessun file")
-        self.assertEqual(self.run_tool("grep", pattern="TOKEN"), "nessun risultato")
+    def test_cancellati_submodule_e_illeggibili(self):
+        tolto = ("diff --git a/old.py b/old.py\ndeleted file mode 100644\nindex 1..0\n"
+                 "--- a/old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n")
+        vuoto = "diff --git a/vuoto.py b/vuoto.py\ndeleted file mode 100644\nindex e69de29..0000000\n"
+        sub = ("diff --git a/community-addons/web b/community-addons/web\n"
+               "index aaa..bbb 160000\n"
+               "--- a/community-addons/web\n+++ b/community-addons/web\n@@ -1 +1 @@\n"
+               "-Subproject commit aaa\n+Subproject commit bbb\n")
+        err = r.urllib.error.URLError("rete")
+        with mock.patch.object(r, "gh", side_effect=err) as gh:
+            text, missing = r.file_context(tolto + vuoto + sub + file_diff("rotto.py"), "abc")
+        self.assertEqual(gh.call_count, 1)  # solo rotto.py
+        self.assertEqual((text, missing), ("", ["rotto.py"]))
 
-    def test_un_opzione_nel_modello_di_ricerca_resta_testo(self):
-        self.add("a.py", "--open-files-in-pager=x\n")
-        self.assertIn("a.py:1:", self.run_tool("grep", pattern="--open-files-in-pager"))
+    def test_righe_di_codice_non_ingannano_le_euristiche(self):
+        doc = ("diff --git a/doc.md b/doc.md\n--- a/doc.md\n+++ b/doc.md\n@@ -1 +1,3 @@\n"
+               "+++ /dev/null\n+Subproject commit abc\n x\n")
+        with mock.patch.object(r, "gh", return_value="testo\n") as gh:
+            text, _ = r.file_context(doc, "abc")
+        self.assertEqual(gh.call_count, 1)
+        self.assertIn("----- file: doc.md -----", text)
 
-    def test_richiesta_sbagliata_torna_come_testo(self):
-        self.assertTrue(r.run_tool({"function": {"name": "rm", "arguments": "{}"}}).startswith("errore:"))
-        self.assertTrue(r.run_tool({"function": {"name": "grep", "arguments": "{rotto"}}).startswith("errore:"))
-        self.assertTrue(self.run_tool("read_file", percorso="a").startswith("errore:"))
-        self.assertTrue(self.run_tool("grep", pattern="(").startswith("errore:"))
+    def test_segreto_rinominato_resta_fuori(self):
+        puro = ("diff --git a/.env b/config.txt\nsimilarity index 100%\n"
+                "rename from .env\nrename to config.txt\n")
+        modificato = ("diff --git a/conf/.env.prod b/conf/app.ini\nsimilarity index 90%\n"
+                      "rename from conf/.env.prod\nrename to conf/app.ini\n"
+                      "--- a/conf/.env.prod\n+++ b/conf/app.ini\n@@ -1 +1 @@\n-K=1\n+K=2\n")
+        out, skipped, _, _ = r.filter_diff(puro + modificato + file_diff("a.py"))
+        self.assertEqual(skipped, [".env", "conf/.env.prod"])
+        self.assertNotIn("config.txt", out)
+        self.assertNotIn("K=2", out)
+        with mock.patch.object(r, "gh", return_value="x = 1\n") as gh, \
+                mock.patch.object(r, "ask", return_value="ok"):
+            body, _, _ = r.run_review(puro + modificato + file_diff("a.py"), "t", ref="abc")
+        self.assertEqual(gh.call_count, 1)  # solo a.py
+        self.assertIn("possibile segreto", body)
+        self.assertIn(".env", body)
 
-
-def tool_response(*calls):
-    res = mock.MagicMock()
-    res.__enter__.return_value.read.return_value = json.dumps({"choices": [{
-        "message": {"content": None, "tool_calls": [
-            {"id": f"c{i}", "type": "function", "function": {"name": n, "arguments": json.dumps(a)}}
-            for i, (n, a) in enumerate(calls)]},
-        "finish_reason": "tool_calls"}]}).encode()
-    return res
-
-
-class Letture(unittest.TestCase):
-    def bodies(self, responses):
-        """Lancia ask() con le risposte date; ritorna (testo, corpi inviati)."""
-        sent = []
-
-        def urlopen(req, timeout):
-            sent.append(json.loads(req.data))
-            return responses(len(sent)) if callable(responses) else responses[len(sent) - 1]
-
-        with mock.patch("urllib.request.urlopen", urlopen):
-            return r.ask("s", "d", ""), sent
-
-    def test_il_risultato_torna_al_modello_poi_la_risposta(self):
-        with mock.patch.object(r, "grep", return_value="a.py:1: import tools"):
-            text, sent = self.bodies([tool_response(("grep", {"pattern": "tools"})), response("LGTM")])
-        self.assertEqual(text, "LGTM")
-        self.assertEqual(sent[1]["messages"][-1],
-                         {"role": "tool", "tool_call_id": "c0", "content": "a.py:1: import tools"})
-        self.assertEqual(sent[1]["messages"][-2]["tool_calls"][0]["id"], "c0")
-
-    def test_piu_richieste_insieme_hanno_tutte_risposta(self):
-        _, sent = self.bodies([tool_response(("rm", {}), ("rm", {})), response("LGTM")])
-        self.assertEqual([m["tool_call_id"] for m in sent[1]["messages"][-2:]], ["c0", "c1"])
-
-    def test_letto_troppo_chiede_la_risposta(self):
-        with mock.patch.object(r, "grep", return_value="x" * r.MAX_TOOL_RESULT), \
-                mock.patch.object(r, "MAX_READ", r.MAX_TOOL_RESULT - 1):
-            _, sent = self.bodies([tool_response(("grep", {"pattern": "x"})), response("LGTM")])
-        self.assertEqual(sent[1]["tool_choice"], "none")
-        self.assertIn("Basta letture", sent[1]["messages"][-1]["content"])
-
-    def test_chi_non_smette_di_leggere_e_un_errore(self):
-        with self.assertRaisesRegex(RuntimeError, "nessuna risposta finale"):
-            self.bodies(lambda n: tool_response(("rm", {})))
+    def test_tempo_massimo_di_lettura(self):
+        clock = iter([0, 0, r.CONTEXT_SECONDS + 1, r.CONTEXT_SECONDS + 1])
+        with mock.patch.object(r.time, "monotonic", side_effect=lambda: next(clock)), \
+                mock.patch.object(r, "gh", return_value="x = 1\n") as gh:
+            _, missing = r.file_context(file_diff("a.py") + file_diff("b.py"), "abc")
+        self.assertEqual(gh.call_count, 1)
+        self.assertEqual(missing, ["b.py"])
 
     def test_temperatura_bassa(self):
-        _, sent = self.bodies([response("LGTM")])
-        self.assertLessEqual(sent[0]["temperature"], 0.3)
+        sent = []
+
+        def up(req, timeout=None):
+            sent.append(json.loads(req.data)["temperature"])
+            return response("ok")
+
+        with mock.patch.object(r.urllib.request, "urlopen", side_effect=up):
+            r.ask("s", "d", "")
+        self.assertEqual(sent, [0.2])
+
+    def test_senza_ref_niente_contesto(self):
+        with mock.patch.object(r, "gh") as gh, mock.patch.object(r, "ask", return_value="ok"):
+            r.run_review(file_diff("a.py"), "t")
+        gh.assert_not_called()
+
+    def test_blocco_file_nel_messaggio(self):
+        system, user = r.build_messages("S", "+x", "", context="----- file: a.py -----\nx\n")
+        tag = re.search(r"<file-(diff-[0-9a-f]{16})>", user["content"]).group(1)
+        self.assertIn(f"<file-{tag}>", system["content"])
+        _, user = r.build_messages("S", "+x", "")
+        self.assertNotIn("<file-", user["content"])
 
 
 class Ask(unittest.TestCase):

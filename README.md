@@ -3,9 +3,7 @@
 Revisore automatico delle PR dei repo Metadonors e Riseact. Su ogni PR, e su
 ogni push diretto sui branch indicati, gpt-oss-120b su Scaleway AI fa due
 revisioni, una su bug e qualità e una sulla sicurezza, e lascia un commento.
-Prima di segnalare apre i file e cerca nel repository, in sola lettura: solo file
-tracciati da git, mai quelli che possono contenere segreti. Legge anche il
-`CLAUDE.md` o l'`AGENTS.md`.
+Legge anche il `CLAUDE.md` o l'`AGENTS.md` del repo.
 
 Se sulla PR c'è almeno un rilievo di gravità alta o critica, il check diventa
 rosso. Il merge resta possibile: chi lo fa lo stesso scrive nella PR il perché.
